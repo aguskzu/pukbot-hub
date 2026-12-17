@@ -1,0 +1,881 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<meta name="referrer" content="no-referrer">
+<title>Private Board</title>
+<style data-loader-style="1">
+  :root {
+    color-scheme: dark;
+    --bg: #0b0a10;
+    --card: #151320;
+    --line: #2a263d;
+    --fg: #f3f1fa;
+    --muted: #a39db8;
+    --accent: #9b7cff;
+    --accent-hover: #b097ff;
+    --err: #ff6b81;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100vh;
+    background: var(--bg); color: var(--fg);
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .card {
+    width: 100%; max-width: 400px; background: var(--card);
+    border: 1px solid var(--line); border-radius: 18px; padding: 28px 26px;
+    box-shadow: 0 24px 60px rgba(0,0,0,.55);
+  }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 600; color: var(--accent);
+    background: rgba(155,124,255,.12); border: 1px solid rgba(155,124,255,.28);
+    padding: 4px 10px; border-radius: 999px; margin-bottom: 14px;
+  }
+  h1 { margin: 0 0 6px; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
+  p.sub { margin: 0 0 20px; font-size: 13.5px; line-height: 1.5; color: var(--muted); }
+  label { display: block; font-size: 12.5px; font-weight: 600; margin: 0 0 6px; color: #dad5ec; }
+  input {
+    width: 100%; padding: 11px 13px; margin: 0 0 15px;
+    background: #0e0c16; color: var(--fg);
+    border: 1px solid var(--line); border-radius: 10px; font-size: 14px; outline: none;
+  }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(155,124,255,.18); }
+  button.primary {
+    width: 100%; padding: 11.5px 16px; border: 0; border-radius: 10px;
+    background: var(--accent); color: #0c0a14; font-size: 14px; font-weight: 700;
+    cursor: pointer; transition: background .15s ease;
+  }
+  button.primary:hover { background: var(--accent-hover); }
+  button.primary:disabled { opacity: .6; cursor: wait; }
+  .err {
+    margin-top: 13px; padding: 10px 12px; border-radius: 9px;
+    background: rgba(255,107,129,.12); border: 1px solid rgba(255,107,129,.3);
+    color: var(--err); font-size: 13px; line-height: 1.4; display: none;
+  }
+  .loading {
+    text-align: center; color: var(--muted); font-size: 14px;
+    display: flex; flex-direction: column; align-items: center; gap: 14px;
+  }
+  .spin {
+    width: 28px; height: 28px; border-radius: 50%;
+    border: 2.5px solid rgba(155,124,255,.22); border-top-color: var(--accent);
+    animation: sp .75s linear infinite;
+  }
+  @keyframes sp { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap" id="boot-root">
+  <div class="loading">
+    <div class="spin"></div>
+    <div id="boot-msg">Verificando acceso privado…</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const DEFAULT_REPO = "aguskzu/pukbot-social";
+  const DEFAULT_BRANCH = "main";
+  const HUB_DIR = "social/hub";
+  const STATE_PATH = HUB_DIR + "/hub-state.json";
+  const COLLECTIONS = ["state", "changes", "ideas", "asks", "ads"];
+  const TRANSPARENT_GIF = "data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=";
+
+  const LS_TOKEN = "puk_gh_token";
+  const LS_NAME = "puk_gh_name";
+  const LS_REPO = "puk_gh_repo";
+
+  const MIME_MAP = {
+    svg: "image/svg+xml",
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    webp: "image/webp",
+    gif: "image/gif",
+    ico: "image/x-icon",
+    mp4: "video/mp4",
+    webm: "video/webm",
+    mov: "video/quicktime"
+  };
+
+  function extOf(path) {
+    const clean = String(path || "").split("?")[0].split("#")[0];
+    const dot = clean.lastIndexOf(".");
+    return dot >= 0 ? clean.slice(dot + 1).toLowerCase() : "";
+  }
+
+  function mimeFor(path) {
+    return MIME_MAP[extOf(path)] || "application/octet-stream";
+  }
+
+  function isVideoPath(path) {
+    const e = extOf(path);
+    return e === "mp4" || e === "webm" || e === "mov";
+  }
+
+  function slugify(s) {
+    return String(s || "")
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "user";
+  }
+
+  function b64ToUtf8(b64) {
+    const bin = atob(String(b64 || "").replace(/\s+/g, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+
+  function utf8ToB64(str) {
+    const bytes = new TextEncoder().encode(str);
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  /* 1. Extract magic link credentials from URL hash immediately and strip from URL */
+  function consumeHashCredentials() {
+    const rawHash = location.hash ? location.hash.slice(1) : "";
+    if (!rawHash || !/(?:^|&)key=/.test(rawHash)) return;
+    try {
+      const params = new URLSearchParams(rawHash);
+      const key = (params.get("key") || "").trim();
+      const name = (params.get("name") || "").trim();
+      const repo = (params.get("repo") || "").trim();
+      const view = (params.get("view") || "").trim();
+      if (key) localStorage.setItem(LS_TOKEN, key);
+      if (name) localStorage.setItem(LS_NAME, name);
+      if (repo) localStorage.setItem(LS_REPO, repo);
+      const cleanUrl = location.pathname + location.search + (view ? "#" + view : "");
+      history.replaceState(null, "", cleanUrl);
+    } catch {}
+  }
+
+  consumeHashCredentials();
+
+  function parsePastedKey(rawInput, currentName) {
+    let key = String(rawInput || "").trim();
+    let name = String(currentName || "").trim();
+    if (key.includes("key=")) {
+      const hashIdx = key.indexOf("#");
+      const q = hashIdx >= 0 ? key.slice(hashIdx + 1) : key;
+      const p = new URLSearchParams(q);
+      if (p.get("key")) key = p.get("key").trim();
+      if (!name && p.get("name")) name = p.get("name").trim();
+    }
+    return { key, name };
+  }
+
+  function getAuth() {
+    return {
+      token: (localStorage.getItem(LS_TOKEN) || "").trim(),
+      name: (localStorage.getItem(LS_NAME) || "").trim(),
+      repo: (localStorage.getItem(LS_REPO) || DEFAULT_REPO).trim() || DEFAULT_REPO
+    };
+  }
+
+  function clearAuth() {
+    localStorage.removeItem(LS_TOKEN);
+  }
+
+  async function ghFetch(path, { token, accept, method = "GET", body, headers = {}, cache = "no-cache" } = {}) {
+    const url = path.startsWith("https://") ? path : "https://api.github.com" + path;
+    const h = Object.assign({
+      "Authorization": "Bearer " + token,
+      "Accept": accept || "application/vnd.github+json"
+    }, headers);
+    if (body !== undefined) h["Content-Type"] = "application/json";
+    return fetch(url, {
+      method,
+      headers: h,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      cache
+    });
+  }
+
+  function showLogin(errorMsg = "") {
+    const savedName = localStorage.getItem(LS_NAME) || "";
+    const root = document.getElementById("boot-root");
+    if (!root) {
+      location.reload();
+      return;
+    }
+    root.innerHTML = `
+      <form class="card" id="login-form" autocomplete="on">
+        <div class="badge">🔒 Acceso privado</div>
+        <h1>Iniciar sesión</h1>
+        <p class="sub">Este tablero lee los contenidos y guarda las revisiones directamente en tu repositorio privado de GitHub.</p>
+        <label for="f-name">Tu nombre</label>
+        <input id="f-name" name="username" type="text" placeholder="Ej: Agus" value="${savedName.replace(/"/g, "&quot;")}" required>
+        <label for="f-key">Clave o enlace de acceso</label>
+        <input id="f-key" name="password" type="password" placeholder="Pegá tu clave privada" autocomplete="current-password" required>
+        <button class="primary" id="f-btn" type="submit">Entrar al tablero</button>
+        <div class="err" id="f-err"></div>
+      </form>
+    `;
+    const errEl = document.getElementById("f-err");
+    if (errorMsg) {
+      errEl.textContent = errorMsg;
+      errEl.style.display = "block";
+    }
+    document.getElementById("login-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById("f-btn");
+      const rawName = document.getElementById("f-name").value;
+      const rawKey = document.getElementById("f-key").value;
+      const { key, name } = parsePastedKey(rawKey, rawName);
+      if (!key) return;
+      btn.disabled = true;
+      btn.textContent = "Verificando…";
+      errEl.style.display = "none";
+      try {
+        const repo = getAuth().repo;
+        const r = await ghFetch(`/repos/${repo}`, { token: key, cache: "no-store" });
+        if (!r.ok) {
+          throw new Error(r.status === 401 || r.status === 403 || r.status === 404
+            ? "Clave inválida o sin permiso para acceder al repositorio privado."
+            : "GitHub respondió HTTP " + r.status);
+        }
+        localStorage.setItem(LS_TOKEN, key);
+        if (name) localStorage.setItem(LS_NAME, name);
+        root.innerHTML = `<div class="loading"><div class="spin"></div><div id="boot-msg">Cargando tablero privado…</div></div>`;
+        await bootAuthenticated();
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = "Entrar al tablero";
+        errEl.textContent = e.message || "No se pudo verificar el acceso.";
+        errEl.style.display = "block";
+      }
+    });
+  }
+
+  /* 2. Media resolution via private GitHub Contents directory listings + Blob/Signed URLs */
+  function createMediaResolver(auth) {
+    const dirCache = new Map();     // dirPath -> { expiresAt, files: Map<name, download_url> }
+    const dirInFlight = new Map();  // dirPath -> Promise
+    const blobCache = new Map();    // cleanMediaPath -> blobUrl
+    const blobInFlight = new Map(); // cleanMediaPath -> Promise<blobUrl>
+
+    function storeDirListing(dirPath, items) {
+      const files = new Map();
+      if (Array.isArray(items)) {
+        for (const it of items) {
+          if (it && it.name && it.download_url) {
+            files.set(it.name, it.download_url);
+          }
+        }
+      }
+      const entry = { expiresAt: Date.now() + 240000, files }; // 4 min TTL (tokens last 5 min)
+      dirCache.set(dirPath, entry);
+      return entry;
+    }
+
+    async function ensureDir(dirPath) {
+      const now = Date.now();
+      const cached = dirCache.get(dirPath);
+      if (cached && cached.expiresAt > now) return cached;
+      if (dirInFlight.has(dirPath)) return dirInFlight.get(dirPath);
+
+      const p = (async () => {
+        const apiPath = `/repos/${auth.repo}/contents/${HUB_DIR}/${dirPath}?ref=${DEFAULT_BRANCH}`;
+        const r = await ghFetch(apiPath, { token: auth.token, cache: "no-store" });
+        if (!r.ok) return { expiresAt: Date.now() + 30000, files: new Map() };
+        const items = await r.json();
+        return storeDirListing(dirPath, items);
+      })().finally(() => dirInFlight.delete(dirPath));
+
+      dirInFlight.set(dirPath, p);
+      return p;
+    }
+
+    function getSyncSignedUrl(cleanPath) {
+      const idx = cleanPath.lastIndexOf("/");
+      if (idx < 0) return null;
+      const dir = cleanPath.slice(0, idx);
+      const fname = cleanPath.slice(idx + 1);
+      const cached = dirCache.get(dir);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.files.get(fname) || null;
+      }
+      return null;
+    }
+
+    async function getSignedUrl(cleanPath) {
+      const sync = getSyncSignedUrl(cleanPath);
+      if (sync) return sync;
+      const idx = cleanPath.lastIndexOf("/");
+      if (idx < 0) return null;
+      const dir = cleanPath.slice(0, idx);
+      const fname = cleanPath.slice(idx + 1);
+      const entry = await ensureDir(dir);
+      return entry.files.get(fname) || null;
+    }
+
+    async function getBlobUrl(cleanPath) {
+      if (blobCache.has(cleanPath)) return blobCache.get(cleanPath);
+      if (blobInFlight.has(cleanPath)) return blobInFlight.get(cleanPath);
+
+      const p = (async () => {
+        const dl = await getSignedUrl(cleanPath);
+        if (!dl) return null;
+        const r = await fetch(dl);
+        if (!r.ok) return null;
+        const buf = await r.arrayBuffer();
+        const blob = new Blob([buf], { type: mimeFor(cleanPath) });
+        const url = URL.createObjectURL(blob);
+        blobCache.set(cleanPath, url);
+        return url;
+      })().finally(() => blobInFlight.delete(cleanPath));
+
+      blobInFlight.set(cleanPath, p);
+      return p;
+    }
+
+    return { storeDirListing, ensureDir, getSyncSignedUrl, getSignedUrl, getBlobUrl, blobCache };
+  }
+
+  function installDomInterceptors(resolver, dataJsonText) {
+    /* Intercept fetch("data.json") */
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      if (typeof input === "string") {
+        const clean = input.split("?")[0];
+        if (clean === "data.json" || clean === "./data.json") {
+          return Promise.resolve(new Response(dataJsonText, {
+            status: 200,
+            headers: { "Content-Type": "application/json; charset=utf-8" }
+          }));
+        }
+      }
+      return origFetch(input, init);
+    };
+
+    const origSetAttr = Element.prototype.setAttribute;
+    const MEDIA_RE = /^media\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(\?.*)?$/;
+
+    /* Viewport-aware lazy loader for <img loading="lazy"> thumbnails */
+    const lazyTargets = new WeakMap();
+    const lazyObserver = typeof IntersectionObserver === "function"
+      ? new IntersectionObserver((entries) => {
+          for (const ent of entries) {
+            if (!ent.isIntersecting) continue;
+            const el = ent.target;
+            lazyObserver.unobserve(el);
+            const task = lazyTargets.get(el);
+            if (task) {
+              lazyTargets.delete(el);
+              task();
+            }
+          }
+        }, { rootMargin: "800px 0px" })
+      : null;
+
+    Element.prototype.setAttribute = function(name, value) {
+      const attr = String(name).toLowerCase();
+      if ((attr === "href" || attr === "src" || attr === "poster") && typeof value === "string") {
+        if (attr === "href" && value.includes("claude.ai/artifact/")) {
+          return origSetAttr.call(this, name, "?page=strategy");
+        }
+        if (MEDIA_RE.test(value)) {
+          const cleanPath = value.split("?")[0];
+          this.__pukReq = this.__pukReq || {};
+          const reqId = (this.__pukReq[attr] || 0) + 1;
+          this.__pukReq[attr] = reqId;
+
+          const tag = this.tagName;
+          if (tag === "VIDEO" && attr === "src" && isVideoPath(cleanPath)) {
+            if (!this.__pukVidFallback) {
+              this.__pukVidFallback = true;
+              this.addEventListener("error", () => {
+                const curPath = this.__pukVideoPath;
+                if (!curPath || this.__pukTriedBlob === curPath) return;
+                this.__pukTriedBlob = curPath;
+                resolver.getBlobUrl(curPath).then((bUrl) => {
+                  if (bUrl && this.__pukVideoPath === curPath) {
+                    origSetAttr.call(this, "src", bUrl);
+                    try { this.load(); } catch {}
+                  }
+                });
+              });
+            }
+            this.__pukVideoPath = cleanPath;
+            this.__pukTriedBlob = null;
+
+            const syncUrl = resolver.getSyncSignedUrl(cleanPath);
+            if (syncUrl) {
+              return origSetAttr.call(this, name, syncUrl);
+            }
+            resolver.getSignedUrl(cleanPath).then((sUrl) => {
+              if (sUrl && this.__pukReq && this.__pukReq[attr] === reqId) {
+                origSetAttr.call(this, name, sUrl);
+              }
+            });
+            return;
+          }
+
+          /* Images, posters, favicons, and download links use typed Blob URLs */
+          if (tag === "A" && attr === "href" && this.hasAttribute("download") && !this.getAttribute("download")) {
+            origSetAttr.call(this, "download", cleanPath.split("/").pop());
+          }
+          if (resolver.blobCache.has(cleanPath)) {
+            return origSetAttr.call(this, name, resolver.blobCache.get(cleanPath));
+          }
+          if (tag === "IMG" && attr === "src") {
+            origSetAttr.call(this, name, TRANSPARENT_GIF);
+          }
+
+          const loadBlob = () => {
+            resolver.getBlobUrl(cleanPath).then((bUrl) => {
+              if (bUrl && this.__pukReq && this.__pukReq[attr] === reqId) {
+                origSetAttr.call(this, name, bUrl);
+              }
+            });
+          };
+
+          if (tag === "IMG" && attr === "src" && lazyObserver) {
+            queueMicrotask(() => {
+              if (!this.__pukReq || this.__pukReq[attr] !== reqId) return;
+              if (this.getAttribute("loading") === "lazy") {
+                lazyTargets.set(this, loadBlob);
+                lazyObserver.observe(this);
+              } else {
+                loadBlob();
+              }
+            });
+          } else {
+            loadBlob();
+          }
+          return;
+        }
+      }
+      return origSetAttr.call(this, name, value);
+    };
+  }
+
+  /* 3. GitHub-backed window.claude ("user" + "db") implementation */
+  function installClaudeGitHubAdapter(auth, ghUser, initialState, initialSha, initialEtag) {
+    let stateSha = initialSha;
+    let stateEtag = initialEtag || "";
+    const stateDoc = {
+      updated_at: initialState.updated_at || new Date().toISOString(),
+      collections: {},
+      profiles: Object.assign({}, initialState.profiles || {})
+    };
+    for (const c of COLLECTIONS) {
+      stateDoc.collections[c] = Object.assign({}, (initialState.collections && initialState.collections[c]) || {});
+    }
+
+    const loginId = (ghUser && ghUser.login ? String(ghUser.login) : "user").toLowerCase();
+    const defaultLoginName = (typeof stateDoc.profiles[loginId] === "string"
+      ? stateDoc.profiles[loginId]
+      : (stateDoc.profiles[loginId] && stateDoc.profiles[loginId].name)) || (ghUser && ghUser.name) || loginId;
+
+    const displayName = auth.name || defaultLoginName;
+    const meId = (!auth.name || slugify(auth.name) === slugify(defaultLoginName) || slugify(auth.name) === slugify(loginId))
+      ? loginId
+      : slugify(auth.name);
+
+    stateDoc.profiles[meId] = displayName;
+
+    const listeners = {};
+    for (const c of COLLECTIONS) listeners[c] = [];
+
+    function makeSnapshot(col) {
+      const colObj = stateDoc.collections[col] || {};
+      const docs = Object.keys(colObj).map((id) => {
+        const copy = JSON.parse(JSON.stringify(colObj[id]));
+        return { id, data: () => copy };
+      });
+      return { docs, metadata: { fromCache: false } };
+    }
+
+    function notify(col) {
+      const snap = makeSnapshot(col);
+      for (const cb of listeners[col].slice()) {
+        try { cb(snap); } catch (e) { console.error(e); }
+      }
+    }
+
+    let pillEl = null;
+    function setPillStatus(suffix = "") {
+      if (!pillEl) return;
+      pillEl.textContent = "🔒 " + displayName + (suffix ? " · " + suffix : "");
+    }
+
+    /* Serialized optimistic GitHub commit queue with automatic 409 conflict merge */
+    const pendingOps = [];
+    let saveChain = Promise.resolve();
+    let isSaving = false;
+
+    function applyOpToDoc(doc, op) {
+      doc.collections[op.col] = doc.collections[op.col] || {};
+      if (op.profile) {
+        doc.profiles = doc.profiles || {};
+        doc.profiles[op.profile[0]] = op.profile[1];
+      }
+      if (op.type === "set") {
+        doc.collections[op.col][op.id] = JSON.parse(JSON.stringify(op.payload));
+      } else if (op.type === "update") {
+        const cur = doc.collections[op.col][op.id] || {};
+        doc.collections[op.col][op.id] = Object.assign({}, cur, JSON.parse(JSON.stringify(op.payload)));
+      } else if (op.type === "delete") {
+        delete doc.collections[op.col][op.id];
+      }
+    }
+
+    async function fetchLatestRemoteState() {
+      const r = await ghFetch(`/repos/${auth.repo}/contents/${STATE_PATH}?ref=${DEFAULT_BRANCH}`, {
+        token: auth.token,
+        cache: "no-store"
+      });
+      if (!r.ok) throw new Error("GitHub GET hub-state HTTP " + r.status);
+      const etag = r.headers.get("ETag") || "";
+      const meta = await r.json();
+      const parsed = JSON.parse(b64ToUtf8(meta.content));
+      return { sha: meta.sha, etag, doc: parsed };
+    }
+
+    function enqueueOp(op) {
+      applyOpToDoc(stateDoc, op);
+      notify(op.col);
+      pendingOps.push(op);
+
+      saveChain = saveChain.catch(() => {}).then(async () => {
+        if (!pendingOps.length) return;
+        const batch = pendingOps.splice(0);
+        isSaving = true;
+        setPillStatus("guardando…");
+        try {
+          for (let attempt = 0; attempt < 4; attempt++) {
+            stateDoc.updated_at = new Date().toISOString();
+            const contentB64 = utf8ToB64(JSON.stringify(stateDoc, null, 2) + "\n");
+            const summaryCols = Array.from(new Set(batch.map((b) => b.col))).join(", ");
+            const res = await ghFetch(`/repos/${auth.repo}/contents/${STATE_PATH}`, {
+              token: auth.token,
+              method: "PUT",
+              cache: "no-store",
+              body: {
+                message: `Tablero (${displayName}): actualizar ${summaryCols}\n\nCo-authored-by: CodeAlta <noreply@codealta.io>`,
+                content: contentB64,
+                sha: stateSha,
+                branch: DEFAULT_BRANCH
+              }
+            });
+            if (res.ok) {
+              const out = await res.json();
+              if (out && out.content && out.content.sha) stateSha = out.content.sha;
+              setPillStatus("");
+              return;
+            }
+            if (res.status === 409 && attempt < 3) {
+              const latest = await fetchLatestRemoteState();
+              stateSha = latest.sha;
+              stateEtag = latest.etag;
+              stateDoc.profiles = Object.assign({}, latest.doc.profiles || {}, { [meId]: displayName });
+              for (const c of COLLECTIONS) {
+                stateDoc.collections[c] = Object.assign({}, (latest.doc.collections && latest.doc.collections[c]) || {});
+              }
+              for (const b of batch) applyOpToDoc(stateDoc, b);
+              for (const p of pendingOps) applyOpToDoc(stateDoc, p);
+              for (const c of COLLECTIONS) notify(c);
+              continue;
+            }
+            const errTxt = await res.text().catch(() => "");
+            throw new Error("GitHub PUT HTTP " + res.status + " " + errTxt.slice(0, 120));
+          }
+        } catch (err) {
+          setPillStatus("error al guardar");
+          throw err;
+        } finally {
+          isSaving = false;
+        }
+      });
+
+      return saveChain;
+    }
+
+    /* Live ETag polling every 15s (304 Not Modified = 0 GitHub rate limit cost) */
+    setInterval(async () => {
+      if (document.visibilityState === "hidden" || isSaving || pendingOps.length > 0) return;
+      try {
+        const headers = stateEtag ? { "If-None-Match": stateEtag } : {};
+        const r = await ghFetch(`/repos/${auth.repo}/contents/${STATE_PATH}?ref=${DEFAULT_BRANCH}`, {
+          token: auth.token,
+          headers,
+          cache: "no-store"
+        });
+        if (r.status === 304 || !r.ok) return;
+        const newEtag = r.headers.get("ETag") || "";
+        const meta = await r.json();
+        if (!meta || !meta.sha || meta.sha === stateSha || isSaving || pendingOps.length > 0) {
+          if (newEtag) stateEtag = newEtag;
+          return;
+        }
+        const remote = JSON.parse(b64ToUtf8(meta.content));
+        stateSha = meta.sha;
+        stateEtag = newEtag;
+        stateDoc.updated_at = remote.updated_at || stateDoc.updated_at;
+        stateDoc.profiles = Object.assign({}, stateDoc.profiles, remote.profiles || {});
+        for (const c of COLLECTIONS) {
+          const nextCol = (remote.collections && remote.collections[c]) || {};
+          if (JSON.stringify(nextCol) !== JSON.stringify(stateDoc.collections[c])) {
+            stateDoc.collections[c] = nextCol;
+            notify(c);
+          }
+        }
+      } catch {}
+    }, 15000);
+
+    function mountUserPill() {
+      const topRight = document.querySelector("#bell") && document.querySelector("#bell").parentElement;
+      if (!topRight || document.getElementById("priv-user-pill")) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "priv-user-pill";
+      btn.className = "pill";
+      btn.title = "Tablero privado conectado a GitHub — clic para cambiar tu nombre o cerrar sesión";
+      pillEl = btn;
+      setPillStatus("");
+      btn.addEventListener("click", () => {
+        const next = prompt('Tu nombre en el tablero privado (o escribí "salir" para cerrar sesión en este navegador):', displayName);
+        if (next === null) return;
+        const clean = next.trim();
+        if (!clean) return;
+        if (clean.toLowerCase() === "salir") {
+          clearAuth();
+          location.reload();
+          return;
+        }
+        localStorage.setItem(LS_NAME, clean);
+        location.reload();
+      });
+      topRight.insertBefore(btn, topRight.firstChild);
+    }
+
+    const userAdapter = {
+      async id() {
+        return meId;
+      },
+      async profiles(ids) {
+        const out = {};
+        for (const id of (ids || [])) {
+          if (!id) continue;
+          const raw = stateDoc.profiles[id];
+          const name = typeof raw === "string" ? raw : (raw && raw.name) || String(id);
+          out[id] = { id, name };
+        }
+        return out;
+      }
+    };
+
+    const dbAdapter = {
+      collection(col) {
+        return {
+          onSnapshot(cb) {
+            listeners[col].push(cb);
+            queueMicrotask(() => cb(makeSnapshot(col)));
+            return () => {
+              const idx = listeners[col].indexOf(cb);
+              if (idx >= 0) listeners[col].splice(idx, 1);
+            };
+          },
+          doc(id) {
+            return {
+              async set(body) {
+                await enqueueOp({ type: "set", col, id, payload: body, profile: [meId, displayName] });
+              },
+              async update(patch) {
+                await enqueueOp({ type: "update", col, id, payload: patch, profile: [meId, displayName] });
+              },
+              async delete() {
+                await enqueueOp({ type: "delete", col, id, profile: [meId, displayName] });
+              }
+            };
+          }
+        };
+      }
+    };
+
+    window.claude = {
+      isGitHubPrivate: true,
+      async use(kind) {
+        if (kind === "user") return userAdapter;
+        if (kind === "db") return dbAdapter;
+        return null;
+      }
+    };
+
+    return { mountUserPill };
+  }
+
+  /* 4. Render Strategy Playbook (?page=strategy) */
+  async function bootStrategy(auth, resolver) {
+    const [stratResp, mediaResp] = await Promise.all([
+      ghFetch(`/repos/${auth.repo}/contents/${HUB_DIR}/strategy.html?ref=${DEFAULT_BRANCH}`, {
+        token: auth.token,
+        accept: "application/vnd.github.raw+json"
+      }),
+      ghFetch(`/repos/${auth.repo}/contents/${HUB_DIR}/media?ref=${DEFAULT_BRANCH}`, {
+        token: auth.token,
+        cache: "no-store"
+      })
+    ]);
+    if (stratResp.status === 401 || stratResp.status === 403 || stratResp.status === 404) {
+      clearAuth();
+      showLogin("Tu sesión expiró o no tiene acceso al repositorio privado.");
+      return;
+    }
+    if (!stratResp.ok) throw new Error("No se pudo cargar strategy.html (HTTP " + stratResp.status + ")");
+    if (mediaResp.ok) resolver.storeDirListing("media", await mediaResp.json());
+
+    let htmlText = await stratResp.text();
+    const refs = Array.from(new Set(htmlText.match(/media\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+/g) || []));
+    await Promise.all(refs.map((r) => resolver.getBlobUrl(r)));
+    for (const r of refs) {
+      const bUrl = resolver.blobCache.get(r);
+      if (bUrl) htmlText = htmlText.split(r).join(bUrl);
+    }
+
+    const parsed = new DOMParser().parseFromString(htmlText, "text/html");
+    document.querySelectorAll("style[data-loader-style]").forEach((el) => el.remove());
+    document.documentElement.removeAttribute("lang");
+    if (parsed.title) document.title = parsed.title;
+    for (const node of Array.from(parsed.head.children)) {
+      if (node.tagName === "TITLE") continue;
+      document.head.appendChild(document.importNode(node, true));
+    }
+    document.body.innerHTML = parsed.body.innerHTML;
+
+    const back = document.createElement("a");
+    back.href = "./";
+    back.textContent = "← Volver al tablero";
+    back.style.cssText = "position:fixed;top:14px;right:16px;z-index:9999;padding:7px 13px;border-radius:999px;background:#191724;color:#f2f0f8;border:1px solid #2a2738;font:600 12.5px/1 Inter,system-ui,sans-serif;text-decoration:none;box-shadow:0 6px 20px rgba(0,0,0,.35)";
+    document.body.appendChild(back);
+  }
+
+  /* 5. Render Main Community Center Board */
+  async function bootAuthenticated() {
+    const auth = getAuth();
+    if (!auth.token) {
+      showLogin();
+      return;
+    }
+
+    const resolver = createMediaResolver(auth);
+    const pageParam = new URLSearchParams(location.search).get("page");
+    if (pageParam === "strategy") {
+      await bootStrategy(auth, resolver);
+      return;
+    }
+
+    const msgEl = document.getElementById("boot-msg");
+    if (msgEl) msgEl.textContent = "Cargando tablero desde GitHub privado…";
+
+    const [userResp, htmlResp, dataResp, stateResp, rootMediaResp] = await Promise.all([
+      ghFetch("/user", { token: auth.token }),
+      ghFetch(`/repos/${auth.repo}/contents/${HUB_DIR}/index.html?ref=${DEFAULT_BRANCH}`, {
+        token: auth.token,
+        accept: "application/vnd.github.raw+json"
+      }),
+      ghFetch(`/repos/${auth.repo}/contents/${HUB_DIR}/data.json?ref=${DEFAULT_BRANCH}`, {
+        token: auth.token,
+        accept: "application/vnd.github.raw+json"
+      }),
+      ghFetch(`/repos/${auth.repo}/contents/${STATE_PATH}?ref=${DEFAULT_BRANCH}`, {
+        token: auth.token,
+        cache: "no-store"
+      }),
+      ghFetch(`/repos/${auth.repo}/contents/${HUB_DIR}/media?ref=${DEFAULT_BRANCH}`, {
+        token: auth.token,
+        cache: "no-store"
+      })
+    ]);
+
+    if ([htmlResp.status, dataResp.status].some((s) => s === 401 || s === 403 || s === 404)) {
+      clearAuth();
+      showLogin("Tu clave no tiene acceso al repositorio privado.");
+      return;
+    }
+    if (!htmlResp.ok || !dataResp.ok) {
+      throw new Error(`Error cargando archivos del repositorio (HTML ${htmlResp.status}, DATA ${dataResp.status})`);
+    }
+
+    const ghUser = userResp.ok ? await userResp.json() : { login: "aguskzu", name: "Agus" };
+    if (rootMediaResp.ok) {
+      resolver.storeDirListing("media", await rootMediaResp.json());
+    }
+
+    const [rawIndexHtml, dataJsonText] = await Promise.all([
+      htmlResp.text(),
+      dataResp.text(),
+      resolver.getBlobUrl("media/hub-logo.svg"),
+      resolver.getBlobUrl("media/mark.svg")
+    ]);
+
+    let initialState = { updated_at: "", collections: {}, profiles: {} };
+    let initialSha = "";
+    let initialEtag = "";
+    if (stateResp.ok) {
+      initialEtag = stateResp.headers.get("ETag") || "";
+      const stateMeta = await stateResp.json();
+      initialSha = stateMeta.sha || "";
+      try {
+        initialState = JSON.parse(b64ToUtf8(stateMeta.content));
+      } catch {}
+    }
+
+    const { mountUserPill } = installClaudeGitHubAdapter(auth, ghUser, initialState, initialSha, initialEtag);
+    installDomInterceptors(resolver, dataJsonText);
+
+    const logoBlob = resolver.blobCache.get("media/hub-logo.svg") || TRANSPARENT_GIF;
+    const preparedHtml = rawIndexHtml
+      .replace(/<script\s+src=["']standalone-db\.js["']\s*><\/script>/gi, "")
+      .replace(/https:\/\/claude\.ai\/artifact\/[A-Za-z0-9_-]+/g, "?page=strategy")
+      .replace(/(["'])media\/hub-logo\.svg\1/g, `$1${logoBlob}$1`);
+
+    const parsed = new DOMParser().parseFromString(preparedHtml, "text/html");
+    const inlineScripts = [];
+    parsed.querySelectorAll("script").forEach((scr) => {
+      if (!scr.src && scr.textContent) inlineScripts.push(scr.textContent);
+      scr.remove();
+    });
+
+    document.querySelectorAll("style[data-loader-style]").forEach((el) => el.remove());
+    document.documentElement.removeAttribute("lang");
+    if (parsed.title) document.title = parsed.title;
+    for (const node of Array.from(parsed.head.children)) {
+      if (node.tagName === "TITLE" || node.tagName === "META") continue;
+      document.head.appendChild(document.importNode(node, true));
+    }
+
+    document.body.className = parsed.body.className || "";
+    document.body.innerHTML = parsed.body.innerHTML;
+    mountUserPill();
+
+    for (const code of inlineScripts) {
+      const s = document.createElement("script");
+      s.textContent = code;
+      document.body.appendChild(s);
+    }
+  }
+
+  bootAuthenticated().catch((err) => {
+    console.error(err);
+    showLogin("Error al cargar el tablero: " + (err && err.message ? err.message : String(err)));
+  });
+})();
+</script>
+</body>
+</html>
