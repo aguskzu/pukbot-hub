@@ -87,7 +87,7 @@
   const DEFAULT_BRANCH = "main";
   const HUB_DIR = "social/hub";
   const STATE_PATH = HUB_DIR + "/hub-state.json";
-  const COLLECTIONS = ["state", "changes", "ideas", "asks", "ads", "trends"];
+  const COLLECTIONS = ["state", "changes", "ideas", "asks", "ads", "trends", "questions"];
   const TRANSPARENT_GIF = "data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=";
 
   const LS_TOKEN = "puk_gh_token";
@@ -476,6 +476,13 @@
     for (const c of COLLECTIONS) {
       stateDoc.collections[c] = Object.assign({}, (initialState.collections && initialState.collections[c]) || {});
     }
+    /* Every save writes the whole file: collections newer than this page must go back as they came, or it would erase them */
+    function carryUnknown(from) {
+      for (const c of Object.keys(from || {})) {
+        if (!COLLECTIONS.includes(c)) stateDoc.collections[c] = from[c];
+      }
+    }
+    carryUnknown(initialState.collections);
 
     const loginId = (ghUser && ghUser.login ? String(ghUser.login) : "user").toLowerCase();
     const defaultLoginName = (typeof stateDoc.profiles[loginId] === "string"
@@ -587,6 +594,7 @@
               for (const c of COLLECTIONS) {
                 stateDoc.collections[c] = Object.assign({}, (latest.doc.collections && latest.doc.collections[c]) || {});
               }
+              carryUnknown(latest.doc.collections);
               for (const b of batch) applyOpToDoc(stateDoc, b);
               for (const p of pendingOps) applyOpToDoc(stateDoc, p);
               for (const c of COLLECTIONS) notify(c);
@@ -628,6 +636,7 @@
         stateEtag = newEtag;
         stateDoc.updated_at = remote.updated_at || stateDoc.updated_at;
         stateDoc.profiles = Object.assign({}, stateDoc.profiles, remote.profiles || {});
+        carryUnknown(remote.collections);
         for (const c of COLLECTIONS) {
           const nextCol = (remote.collections && remote.collections[c]) || {};
           if (JSON.stringify(nextCol) !== JSON.stringify(stateDoc.collections[c])) {
