@@ -282,10 +282,10 @@
       return entry;
     }
 
-    async function ensureDir(dirPath) {
+    async function ensureDir(dirPath, fresh = false) {
       const now = Date.now();
       const cached = dirCache.get(dirPath);
-      if (cached && cached.expiresAt > now) return cached;
+      if (!fresh && cached && cached.expiresAt > now) return cached;
       if (dirInFlight.has(dirPath)) return dirInFlight.get(dirPath);
 
       const p = (async () => {
@@ -312,14 +312,15 @@
       return null;
     }
 
-    async function getSignedUrl(cleanPath) {
-      const sync = getSyncSignedUrl(cleanPath);
+    /* fresh: ask GitHub for a new link even if the cached one looks valid (an expired link answers 404) */
+    async function getSignedUrl(cleanPath, fresh = false) {
+      const sync = fresh ? null : getSyncSignedUrl(cleanPath);
       if (sync) return sync;
       const idx = cleanPath.lastIndexOf("/");
       if (idx < 0) return null;
       const dir = cleanPath.slice(0, idx);
       const fname = cleanPath.slice(idx + 1);
-      const entry = await ensureDir(dir);
+      const entry = await ensureDir(dir, fresh);
       return entry.files.get(fname) || null;
     }
 
@@ -328,9 +329,14 @@
       if (blobInFlight.has(cleanPath)) return blobInFlight.get(cleanPath);
 
       const p = (async () => {
-        const dl = await getSignedUrl(cleanPath);
+        let dl = await getSignedUrl(cleanPath);
         if (!dl) return null;
-        const r = await fetch(dl);
+        let r = await fetch(dl);
+        if (r.status === 404) {
+          dl = await getSignedUrl(cleanPath, true);
+          if (!dl) return null;
+          r = await fetch(dl);
+        }
         if (!r.ok) return null;
         const buf = await r.arrayBuffer();
         const blob = new Blob([buf], { type: mimeFor(cleanPath) });
@@ -382,6 +388,29 @@
         }, { rootMargin: "800px 0px" })
       : null;
 
+    /* The signed link of a video expires while its post stays open. Get a new one and go on from the same second,
+       playing if it was playing; if the new link fails too, download the whole file. */
+    async function recoverVideo(video) {
+      const path = video.__pukVideoPath;
+      if (!path || video.__pukTriedBlob === path) return;
+      const at = video.currentTime;
+      let playing = !video.paused;
+      const relink = Date.now() - (video.__pukRelinkedAt || 0) > 10000;
+      if (relink) video.__pukRelinkedAt = Date.now();
+      else video.__pukTriedBlob = path;
+      let url = null;
+      try { url = relink ? await resolver.getSignedUrl(path, true) : await resolver.getBlobUrl(path); } catch {}
+      if (video.__pukVideoPath !== path) return;
+      if (!url) {
+        if (relink) recoverVideo(video);
+        return;
+      }
+      if (at) video.addEventListener("loadedmetadata", () => { video.currentTime = at; }, { once: true });
+      playing = playing || !video.paused; // play pressed while the link was on its way
+      origSetAttr.call(video, "src", url);
+      if (playing && video.isConnected) video.play().catch(() => {});
+    }
+
     Element.prototype.setAttribute = function(name, value) {
       const attr = String(name).toLowerCase();
       if ((attr === "href" || attr === "src" || attr === "poster") && typeof value === "string") {
@@ -398,20 +427,11 @@
           if (tag === "VIDEO" && attr === "src" && isVideoPath(cleanPath)) {
             if (!this.__pukVidFallback) {
               this.__pukVidFallback = true;
-              this.addEventListener("error", () => {
-                const curPath = this.__pukVideoPath;
-                if (!curPath || this.__pukTriedBlob === curPath) return;
-                this.__pukTriedBlob = curPath;
-                resolver.getBlobUrl(curPath).then((bUrl) => {
-                  if (bUrl && this.__pukVideoPath === curPath) {
-                    origSetAttr.call(this, "src", bUrl);
-                    try { this.load(); } catch {}
-                  }
-                });
-              });
+              this.addEventListener("error", () => recoverVideo(this));
             }
             this.__pukVideoPath = cleanPath;
             this.__pukTriedBlob = null;
+            this.__pukRelinkedAt = 0;
 
             const syncUrl = resolver.getSyncSignedUrl(cleanPath);
             if (syncUrl) {
